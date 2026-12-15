@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>赤ランプ点灯番号リーダー</title>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <style>
+    body { font-family: sans-serif; margin: 0; padding: 12px; background: #111; color: #fff; }
+    #wrap { position: relative; max-width: 100%; }
+    video { display: none; }
+    canvas { width: 100%; border-radius: 8px; background: #000; }
+    .panel { margin-top: 12px; padding: 12px; background: #222; border-radius: 8px; }
+    .lit { color: #ff5252; font-weight: bold; font-size: 1.2em; }
+    button { padding: 10px 16px; font-size: 16px; border-radius: 6px; border: none; background: #2196f3; color: #fff; }
+  </style>
+</head>
+<body>
+  <h3>青ラベル数字＆真下赤ランプ同時判定</h3>
+  <button id="startBtn">背面カメラを開始</button>
+
+  <div id="wrap">
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <div class="panel">
+    <div>赤ランプ点灯中の番号: <span id="litList" class="lit">なし</span></div>
+    <div id="status" style="margin-top:6px; font-size:0.9em; color:#aaa;">待機中</div>
+  </div>
+
+  <script>
+    const startBtn = document.getElementById("startBtn");
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const litListEl = document.getElementById("litList");
+    const statusEl = document.getElementById("status");
+
+    let worker = null;
+    let isRecognizing = false;
+
+    startBtn.addEventListener("click", async () => {
+      statusEl.textContent = "OCRエンジン初期化中...";
+      if (!worker) {
+        worker = await Tesseract.createWorker("eng");
+        await worker.setParameters({
+          tessedit_char_whitelist: "0123456789",
+          tessedit_pageseg_mode: Tesseract.PSM.SINGLE_WORD,
+        });
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      video.srcObject = stream;
+      await video.play();
+
+      canvas.width = video.videoWidth || 640;
+      canvas.height = video.videoHeight || 480;
+      statusEl.textContent = "カメラ稼働中（ラベルに枠を合わせてください）";
+      requestAnimationFrame(loop);
+    });
+
+    // 青いラベル領域を横方向スキャンで簡易抽出
+    function findBlueBoxes(imgData, w, h) {
+      const d = imgData.data;
+      const mask = new Uint8Array(w * h);
+
+      for (let y = 0; y < h; y += 2) {
+        for (let x = 0; x < w; x += 2) {
+          const idx = (y * w + x) * 4;
+          const r = d[idx], g = d[idx + 1], b = d[idx + 2];
+          // 青色判定（環境光に合わせて調整）
+          if (b > 110 && b - r > 35 && b - g > 15) {
+            mask[y * w + x] = 1;
+          }
+        }
+      }
+
+      // 横方向の連続青ピクセルからラベル候補をまとめる
+      const boxes = [];
+      for (let y = 20; y < h - 80; y += 6) {
+        let x = 0;
+        while (x < w) {
+          if (mask[y * w + x]) {
+            const startX = x;
+            while (x < w && mask[y * w + x]) x += 2;
+            const boxW = x - startX;
+            if (boxW >= 24 && boxW <= 140) {
+              const boxH = Math.round(boxW * 0.75);
+              boxes.push({ x: startX, y: Math.max(0, y - Math.round(boxH * 0.4)), w: boxW, h: boxH });
+            }
+          } else {
+            x += 2;
+          }
+        }
+      }
+
+      // 重複する枠を間引く
+      const filtered = [];
+      for (const b of boxes) {
+        if (!filtered.some(f => Math.abs(f.x - b.x) < b.w * 0.6 && Math.abs(f.y - b.y) < b.h * 0.6)) {
+          filtered.push(b);
+        }
+      }
+      return filtered.slice(0, 12);
+    }
+
+    // ラベル真下エリアの赤ランプ点灯率を計算
+    function checkRedBelow(imgData, w, h, box) {
+      const d = imgData.data;
+      const rx0 = Math.max(0, box.x);
+      const rx1 = Math.min(w, box.x + box.w);
+      const ry0 = Math.min(h, box.y + box.h + 4);
+      const ry1 = Math.min(h, box.y + box.h * 2.4);
+
+      let total = 0;
+      let redCount = 0;
+
+      for (let y = Math.floor(ry0); y < Math.floor(ry1); y += 2) {
+        for (let x = Math.floor(rx0); x < Math.floor(rx1); x += 2) {
+          const idx = (y * w + x) * 4;
+          const r = d[idx], g = d[idx + 1], b = d[idx + 2];
+          total++;
+          // 高輝度かつ赤みが強いピクセル
+          if (r > 170 && r - g > 70 && r - b > 70) {
+            redCount++;
+          }
+        }
+      }
+      return total > 0 ? redCount / total : 0;
+    }
+
+    async function processBoxes(boxes) {
+      if (isRecognizing || boxes.length === 0 || !worker) return;
+      isRecognizing = true;
+
+      const fullImg = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const cropCanvas = document.createElement("canvas");
+      const cropCtx = cropCanvas.getContext("2d");
+      const litNumbers = [];
+
+      for (const box of boxes) {
+        cropCanvas.width = box.w * 2;
+        cropCanvas.height = box.h * 2;
+        cropCtx.drawImage(canvas, box.x, box.y, box.w, box.h, 0, 0, cropCanvas.width, cropCanvas.height);
+
+        const { data } = await worker.recognize(cropCanvas);
+        const num = parseInt(data.text.replace(/\D/g, ""), 10);
+        const redRatio = checkRedBelow(fullImg, canvas.width, canvas.height, box);
+        const isLit = redRatio > 0.12; // 点灯しきい値（現場の明るさで調整）
+
+        box.labelText = (num >= 1 && num <= 12) ? `${num}` : "?";
+        box.isLit = isLit;
+        if (box.labelText !== "?" && isLit) {
+          litNumbers.push(Number(box.labelText));
+        }
+      }
+
+      window.__lastBoxes = boxes;
+      litListEl.textContent = litNumbers.length > 0 ? litNumbers.sort((a, b) => a - b).join(", ") : "なし";
+      isRecognizing = false;
+    }
+
+    function loop() {
+      if (video.readyState === video.HAVE_ENOUGH_DATA) {
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const boxes = findBlueBoxes(imgData, canvas.width, canvas.height);
+
+        // 描画（青ラベル枠と真下の赤ランプ判定エリア）
+        for (const box of boxes) {
+          ctx.strokeStyle = "#00e5ff";
+          ctx.lineWidth = 2;
+          ctx.strokeRect(box.x, box.y, box.w, box.h);
+
+          const ry0 = box.y + box.h + 4;
+          const rh = box.h * 1.4;
+          ctx.strokeStyle = "#ff5252";
+          ctx.strokeRect(box.x, ry0, box.w, rh);
+        }
+
+        if (window.__lastBoxes) {
+          for (const b of window.__lastBoxes) {
+            ctx.fillStyle = b.isLit ? "#ff1744" : "#00e676";
+            ctx.font = "bold 18px sans-serif";
+            ctx.fillText(`${b.labelText}:${b.isLit ? "ON" : "OFF"}`, b.x, Math.max(18, b.y - 4));
+          }
+        }
+
+        processBoxes(boxes);
+      }
+      requestAnimationFrame(loop);
+    }
+  </script>
+</body>
+</html>
