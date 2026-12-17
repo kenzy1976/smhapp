@@ -12,12 +12,20 @@
     canvas { width: 100%; border-radius: 8px; background: #000; }
     .panel { margin-top: 12px; padding: 12px; background: #222; border-radius: 8px; }
     .lit { color: #ff5252; font-weight: bold; font-size: 1.2em; }
-    button { padding: 10px 16px; font-size: 16px; border-radius: 6px; border: none; background: #2196f3; color: #fff; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    button { padding: 10px 16px; font-size: 16px; border-radius: 6px; border: none; background: #2196f3; color: #fff; cursor: pointer; }
+    button#sendBtn { background: #00a86b; }
+    button:disabled { background: #555; cursor: not-allowed; }
+    #sendStatus { margin-top: 8px; font-size: 0.9em; color: #81c784; min-height: 1.2em; }
   </style>
 </head>
 <body>
   <h3>番号（1〜216）＆赤ランプ同時判定</h3>
-  <button id="startBtn">背面カメラを開始</button>
+
+  <div class="controls">
+    <button id="startBtn">背面カメラを開始</button>
+    <button id="sendBtn" type="button">スプレッドシートへ記録</button>
+  </div>
 
   <div id="wrap">
     <video id="video" playsinline autoplay muted></video>
@@ -26,19 +34,26 @@
 
   <div class="panel">
     <div>赤ランプ点灯中の番号: <span id="litList" class="lit">なし</span></div>
+    <div id="sendStatus"></div>
     <div id="status" style="margin-top:6px; font-size:0.9em; color:#aaa;">待機中</div>
   </div>
 
   <script>
+    // ★ ここにGASのWebアプリURL（.../exec）を貼り付けてください
+    const GAS_WEB_APP_URL = "https://script.google.com/a/macros/kaytay.biz/s/AKfycbzflG97JgqBtxjuTcyExTIFdjTnilujvWzC8Mwheazf4O8XEktRAWKv0okJkfVnU9Sb_A/exec";
+
     const startBtn = document.getElementById("startBtn");
+    const sendBtn = document.getElementById("sendBtn");
     const video = document.getElementById("video");
     const canvas = document.getElementById("canvas");
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     const litListEl = document.getElementById("litList");
+    const sendStatusEl = document.getElementById("sendStatus");
     const statusEl = document.getElementById("status");
 
     let worker = null;
     let isRecognizing = false;
+    let currentLitNumbers = [];
 
     startBtn.addEventListener("click", async () => {
       statusEl.textContent = "OCRエンジン初期化中...";
@@ -62,6 +77,44 @@
       statusEl.textContent = "カメラ稼働中（番号ラベルとランプを枠内に映してください）";
       requestAnimationFrame(loop);
     });
+
+    // 点灯中の番号をGASへ送信する処理
+    async function sendLitNumbersToSheet() {
+      if (!GAS_WEB_APP_URL || GAS_WEB_APP_URL.includes("YOUR_DEPLOYMENT_ID")) {
+        sendStatusEl.style.color = "#ff8a80";
+        sendStatusEl.textContent = "先にコード内の GAS_WEB_APP_URL を自分のURLに書き換えてください。";
+        return;
+      }
+
+      sendBtn.disabled = true;
+      sendStatusEl.style.color = "#ffd54f";
+      sendStatusEl.textContent = "スプレッドシートへ送信中...";
+
+      try {
+        const payload = {
+          litNumbers: currentLitNumbers,
+          note: "smhapp",
+        };
+
+        await fetch(GAS_WEB_APP_URL, {
+          method: "POST",
+          mode: "no-cors",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(payload),
+        });
+
+        const textNums = currentLitNumbers.length > 0 ? currentLitNumbers.join(", ") : "なし";
+        sendStatusEl.style.color = "#81c784";
+        sendStatusEl.textContent = `送信しました（点灯番号: ${textNums}）`;
+      } catch (err) {
+        sendStatusEl.style.color = "#ff8a80";
+        sendStatusEl.textContent = `送信エラー: ${err.message}`;
+      } finally {
+        sendBtn.disabled = false;
+      }
+    }
+
+    sendBtn.addEventListener("click", sendLitNumbersToSheet);
 
     // 青ボタンを目印にし、その「上の白数字ラベル」と「下段の赤ランプ」領域を算出
     function findUnitsFromBlueButton(imgData, w, h) {
@@ -96,7 +149,6 @@
         }
       }
 
-      // 重複する青ボタン枠を間引く
       const filteredBtns = [];
       for (const btn of buttons) {
         if (!filteredBtns.some(f => Math.abs(f.x - btn.x) < btn.w * 0.7 && Math.abs(f.y - btn.y) < btn.h * 0.8)) {
@@ -104,8 +156,6 @@
         }
       }
 
-      // 各青ボタンに対して「上の数字ラベル枠（ocrBox）」と「下段の赤ランプ枠（lampBox）」を作成
-      // ※ 実機写真に合わせてオフセット比率を調整可能
       return filteredBtns.slice(0, 12).map(btn => {
         const centerX = btn.x + btn.w * 0.5;
         const ocrW = Math.round(btn.w * 1.4);
@@ -128,7 +178,6 @@
       });
     }
 
-    // 下段ランプ枠内の赤色＋高輝度ピクセル割合を計算
     function checkRedInBox(imgData, w, h, box) {
       const d = imgData.data;
       const rx0 = Math.max(0, Math.floor(box.x));
@@ -144,7 +193,6 @@
           const idx = (y * w + x) * 4;
           const r = d[idx], g = d[idx + 1], b = d[idx + 2];
           total++;
-          // 赤みが強い発光 または 白飛びを伴う強い赤色発光
           const isStrongRed = r > 165 && r - g > 65 && r - b > 65;
           const isBrightGlow = r > 220 && g > 150 && b > 150 && r >= g && r >= b;
           if (isStrongRed || isBrightGlow) {
@@ -162,7 +210,7 @@
       const fullImg = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const cropCanvas = document.createElement("canvas");
       const cropCtx = cropCanvas.getContext("2d");
-      const litNumbers = [];
+      const litSet = new Set();
 
       for (const u of units) {
         cropCanvas.width = u.ocrBox.w * 2;
@@ -181,12 +229,13 @@
         u.labelText = (num >= 1 && num <= 216) ? `${num}` : "?";
         u.isLit = isLit;
         if (u.labelText !== "?" && isLit) {
-          litNumbers.push(Number(u.labelText));
+          litSet.add(Number(u.labelText));
         }
       }
 
+      currentLitNumbers = Array.from(litSet).sort((a, b) => a - b);
       window.__lastUnits = units;
-      litListEl.textContent = litNumbers.length > 0 ? litNumbers.sort((a, b) => a - b).join(", ") : "なし";
+      litListEl.textContent = currentLitNumbers.length > 0 ? currentLitNumbers.join(", ") : "なし";
       isRecognizing = false;
     }
 
@@ -197,12 +246,10 @@
         const units = findUnitsFromBlueButton(imgData, canvas.width, canvas.height);
 
         for (const u of units) {
-          // 上部の数字ラベル枠（水色）
           ctx.strokeStyle = "#00e5ff";
           ctx.lineWidth = 2;
           ctx.strokeRect(u.ocrBox.x, u.ocrBox.y, u.ocrBox.w, u.ocrBox.h);
 
-          // 下段のランプ判定枠（赤）
           ctx.strokeStyle = "#ff5252";
           ctx.strokeRect(u.lampBox.x, u.lampBox.y, u.lampBox.w, u.lampBox.h);
         }
