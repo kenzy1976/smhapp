@@ -16,7 +16,7 @@
   </style>
 </head>
 <body>
-  <h3>青ラベル数字＆真下赤ランプ同時判定</h3>
+  <h3>番号（1〜216）＆赤ランプ同時判定</h3>
   <button id="startBtn">背面カメラを開始</button>
 
   <div id="wrap">
@@ -59,12 +59,12 @@
 
       canvas.width = video.videoWidth || 640;
       canvas.height = video.videoHeight || 480;
-      statusEl.textContent = "カメラ稼働中（ラベルに枠を合わせてください）";
+      statusEl.textContent = "カメラ稼働中（番号ラベルとランプを枠内に映してください）";
       requestAnimationFrame(loop);
     });
 
-    // 青いラベル領域を横方向スキャンで簡易抽出
-    function findBlueBoxes(imgData, w, h) {
+    // 青ボタンを目印にし、その「上の白数字ラベル」と「下段の赤ランプ」領域を算出
+    function findUnitsFromBlueButton(imgData, w, h) {
       const d = imgData.data;
       const mask = new Uint8Array(w * h);
 
@@ -72,25 +72,23 @@
         for (let x = 0; x < w; x += 2) {
           const idx = (y * w + x) * 4;
           const r = d[idx], g = d[idx + 1], b = d[idx + 2];
-          // 青色判定（環境光に合わせて調整）
           if (b > 110 && b - r > 35 && b - g > 15) {
             mask[y * w + x] = 1;
           }
         }
       }
 
-      // 横方向の連続青ピクセルからラベル候補をまとめる
-      const boxes = [];
-      for (let y = 20; y < h - 80; y += 6) {
+      const buttons = [];
+      for (let y = 40; y < h - 40; y += 6) {
         let x = 0;
         while (x < w) {
           if (mask[y * w + x]) {
             const startX = x;
             while (x < w && mask[y * w + x]) x += 2;
-            const boxW = x - startX;
-            if (boxW >= 24 && boxW <= 140) {
-              const boxH = Math.round(boxW * 0.75);
-              boxes.push({ x: startX, y: Math.max(0, y - Math.round(boxH * 0.4)), w: boxW, h: boxH });
+            const bw = x - startX;
+            if (bw >= 20 && bw <= 140) {
+              const bh = Math.max(16, Math.round(bw * 0.55));
+              buttons.push({ x: startX, y: Math.max(0, y - Math.round(bh * 0.5)), w: bw, h: bh });
             }
           } else {
             x += 2;
@@ -98,43 +96,67 @@
         }
       }
 
-      // 重複する枠を間引く
-      const filtered = [];
-      for (const b of boxes) {
-        if (!filtered.some(f => Math.abs(f.x - b.x) < b.w * 0.6 && Math.abs(f.y - b.y) < b.h * 0.6)) {
-          filtered.push(b);
+      // 重複する青ボタン枠を間引く
+      const filteredBtns = [];
+      for (const btn of buttons) {
+        if (!filteredBtns.some(f => Math.abs(f.x - btn.x) < btn.w * 0.7 && Math.abs(f.y - btn.y) < btn.h * 0.8)) {
+          filteredBtns.push(btn);
         }
       }
-      return filtered.slice(0, 12);
+
+      // 各青ボタンに対して「上の数字ラベル枠（ocrBox）」と「下段の赤ランプ枠（lampBox）」を作成
+      // ※ 実機写真に合わせてオフセット比率を調整可能
+      return filteredBtns.slice(0, 12).map(btn => {
+        const centerX = btn.x + btn.w * 0.5;
+        const ocrW = Math.round(btn.w * 1.4);
+        const ocrH = Math.round(btn.h * 1.4);
+        const ocrX = Math.max(0, Math.min(w - ocrW, Math.round(centerX - ocrW * 0.5)));
+        const ocrY = Math.max(0, Math.round(btn.y - btn.h * 3.8));
+
+        const lampW = Math.round(btn.w * 1.1);
+        const lampH = Math.round(btn.h * 1.6);
+        const lampX = Math.max(0, Math.min(w - lampW, Math.round(centerX - lampW * 0.5)));
+        const lampY = Math.min(h - lampH, Math.round(btn.y + btn.h * 2.2));
+
+        return {
+          btn,
+          ocrBox: { x: ocrX, y: ocrY, w: ocrW, h: ocrH },
+          lampBox: { x: lampX, y: lampY, w: lampW, h: lampH },
+          labelText: "?",
+          isLit: false,
+        };
+      });
     }
 
-    // ラベル真下エリアの赤ランプ点灯率を計算
-    function checkRedBelow(imgData, w, h, box) {
+    // 下段ランプ枠内の赤色＋高輝度ピクセル割合を計算
+    function checkRedInBox(imgData, w, h, box) {
       const d = imgData.data;
-      const rx0 = Math.max(0, box.x);
-      const rx1 = Math.min(w, box.x + box.w);
-      const ry0 = Math.min(h, box.y + box.h + 4);
-      const ry1 = Math.min(h, box.y + box.h * 2.4);
+      const rx0 = Math.max(0, Math.floor(box.x));
+      const rx1 = Math.min(w, Math.floor(box.x + box.w));
+      const ry0 = Math.max(0, Math.floor(box.y));
+      const ry1 = Math.min(h, Math.floor(box.y + box.h));
 
       let total = 0;
-      let redCount = 0;
+      let litPixels = 0;
 
-      for (let y = Math.floor(ry0); y < Math.floor(ry1); y += 2) {
-        for (let x = Math.floor(rx0); x < Math.floor(rx1); x += 2) {
+      for (let y = ry0; y < ry1; y += 2) {
+        for (let x = rx0; x < rx1; x += 2) {
           const idx = (y * w + x) * 4;
           const r = d[idx], g = d[idx + 1], b = d[idx + 2];
           total++;
-          // 高輝度かつ赤みが強いピクセル
-          if (r > 170 && r - g > 70 && r - b > 70) {
-            redCount++;
+          // 赤みが強い発光 または 白飛びを伴う強い赤色発光
+          const isStrongRed = r > 165 && r - g > 65 && r - b > 65;
+          const isBrightGlow = r > 220 && g > 150 && b > 150 && r >= g && r >= b;
+          if (isStrongRed || isBrightGlow) {
+            litPixels++;
           }
         }
       }
-      return total > 0 ? redCount / total : 0;
+      return total > 0 ? litPixels / total : 0;
     }
 
-    async function processBoxes(boxes) {
-      if (isRecognizing || boxes.length === 0 || !worker) return;
+    async function processUnits(units) {
+      if (isRecognizing || units.length === 0 || !worker) return;
       isRecognizing = true;
 
       const fullImg = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -142,24 +164,28 @@
       const cropCtx = cropCanvas.getContext("2d");
       const litNumbers = [];
 
-      for (const box of boxes) {
-        cropCanvas.width = box.w * 2;
-        cropCanvas.height = box.h * 2;
-        cropCtx.drawImage(canvas, box.x, box.y, box.w, box.h, 0, 0, cropCanvas.width, cropCanvas.height);
+      for (const u of units) {
+        cropCanvas.width = u.ocrBox.w * 2;
+        cropCanvas.height = u.ocrBox.h * 2;
+        cropCtx.drawImage(
+          canvas,
+          u.ocrBox.x, u.ocrBox.y, u.ocrBox.w, u.ocrBox.h,
+          0, 0, cropCanvas.width, cropCanvas.height
+        );
 
         const { data } = await worker.recognize(cropCanvas);
         const num = parseInt(data.text.replace(/\D/g, ""), 10);
-        const redRatio = checkRedBelow(fullImg, canvas.width, canvas.height, box);
-        const isLit = redRatio > 0.12; // 点灯しきい値（現場の明るさで調整）
+        const redRatio = checkRedInBox(fullImg, canvas.width, canvas.height, u.lampBox);
+        const isLit = redRatio > 0.10;
 
-        box.labelText = (num >= 1 && num <= 12) ? `${num}` : "?";
-        box.isLit = isLit;
-        if (box.labelText !== "?" && isLit) {
-          litNumbers.push(Number(box.labelText));
+        u.labelText = (num >= 1 && num <= 216) ? `${num}` : "?";
+        u.isLit = isLit;
+        if (u.labelText !== "?" && isLit) {
+          litNumbers.push(Number(u.labelText));
         }
       }
 
-      window.__lastBoxes = boxes;
+      window.__lastUnits = units;
       litListEl.textContent = litNumbers.length > 0 ? litNumbers.sort((a, b) => a - b).join(", ") : "なし";
       isRecognizing = false;
     }
@@ -168,29 +194,32 @@
       if (video.readyState === video.HAVE_ENOUGH_DATA) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
         const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const boxes = findBlueBoxes(imgData, canvas.width, canvas.height);
+        const units = findUnitsFromBlueButton(imgData, canvas.width, canvas.height);
 
-        // 描画（青ラベル枠と真下の赤ランプ判定エリア）
-        for (const box of boxes) {
+        for (const u of units) {
+          // 上部の数字ラベル枠（水色）
           ctx.strokeStyle = "#00e5ff";
           ctx.lineWidth = 2;
-          ctx.strokeRect(box.x, box.y, box.w, box.h);
+          ctx.strokeRect(u.ocrBox.x, u.ocrBox.y, u.ocrBox.w, u.ocrBox.h);
 
-          const ry0 = box.y + box.h + 4;
-          const rh = box.h * 1.4;
+          // 下段のランプ判定枠（赤）
           ctx.strokeStyle = "#ff5252";
-          ctx.strokeRect(box.x, ry0, box.w, rh);
+          ctx.strokeRect(u.lampBox.x, u.lampBox.y, u.lampBox.w, u.lampBox.h);
         }
 
-        if (window.__lastBoxes) {
-          for (const b of window.__lastBoxes) {
-            ctx.fillStyle = b.isLit ? "#ff1744" : "#00e676";
+        if (window.__lastUnits) {
+          for (const u of window.__lastUnits) {
+            ctx.fillStyle = u.isLit ? "#ff1744" : "#00e676";
             ctx.font = "bold 18px sans-serif";
-            ctx.fillText(`${b.labelText}:${b.isLit ? "ON" : "OFF"}`, b.x, Math.max(18, b.y - 4));
+            ctx.fillText(
+              `${u.labelText}:${u.isLit ? "ON" : "OFF"}`,
+              u.ocrBox.x,
+              Math.max(18, u.ocrBox.y - 4)
+            );
           }
         }
 
-        processBoxes(boxes);
+        processUnits(units);
       }
       requestAnimationFrame(loop);
     }
