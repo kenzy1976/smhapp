@@ -1,9 +1,9 @@
-<!DOCTYPE html>
+!DOCTYPE html>
 <html lang="ja">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>赤ランプ点灯番号リーダー</title>
+  <title>糸切れ番号リーダー</title>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <style>
     body { font-family: sans-serif; margin: 0; padding: 12px; background: #111; color: #fff; }
@@ -20,7 +20,7 @@
   </style>
 </head>
 <body>
-  <h3>青ラベル数字（1〜216）＆上段赤ランプ同時判定</h3>
+  <h3>黒ローラー糸切れ（1〜216）＆左上青ラベル読取</h3>
 
   <div class="controls">
     <button id="startBtn">背面カメラを開始</button>
@@ -33,14 +33,14 @@
   </div>
 
   <div class="panel">
-    <div>赤ランプ点灯中の番号: <span id="litList" class="lit">なし</span></div>
+    <div>糸切れ中の番号: <span id="litList" class="lit">なし</span></div>
     <div id="sendStatus"></div>
     <div id="status" style="margin-top:6px; font-size:0.9em; color:#aaa;">待機中</div>
   </div>
 
   <script>
     // ★ 自分のGAS WebアプリURL（.../exec）に書き換えてください
-    const GAS_WEB_APP_URL = "https://script.google.com/a/macros/kaytay.biz/s/AKfycbxPvEixihyoeYCCq_17wDREy1X23ad7rpiyPWJJB3-JBthEJEmZ120g3MLWnkULgD83oA/exec";
+    const GAS_WEB_APP_URL = "https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec";
 
     const startBtn = document.getElementById("startBtn");
     const sendBtn = document.getElementById("sendBtn");
@@ -53,7 +53,7 @@
 
     let worker = null;
     let isRecognizing = false;
-    let currentLitNumbers = [];
+    let currentBrokenNumbers = [];
 
     startBtn.addEventListener("click", async () => {
       statusEl.textContent = "OCRエンジン初期化中...";
@@ -74,11 +74,11 @@
 
       canvas.width = video.videoWidth || 640;
       canvas.height = video.videoHeight || 480;
-      statusEl.textContent = "カメラ稼働中（青ラベルと上段の赤ランプを映してください）";
+      statusEl.textContent = "カメラ稼働中（黒ローラーと左上の青ラベルを映してください）";
       requestAnimationFrame(loop);
     });
 
-    async function sendLitNumbersToSheet() {
+    async function sendBrokenNumbersToSheet() {
       if (!GAS_WEB_APP_URL || GAS_WEB_APP_URL.includes("YOUR_DEPLOYMENT_ID")) {
         sendStatusEl.style.color = "#ff8a80";
         sendStatusEl.textContent = "GAS_WEB_APP_URL を自分のURLに書き換えてください。";
@@ -92,11 +92,11 @@
           method: "POST",
           mode: "no-cors",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({ litNumbers: currentLitNumbers, note: "smhapp-top-led" }),
+          body: JSON.stringify({ litNumbers: currentBrokenNumbers, note: "smhapp-roller-break" }),
         });
-        const textNums = currentLitNumbers.length > 0 ? currentLitNumbers.join(", ") : "なし";
+        const textNums = currentBrokenNumbers.length > 0 ? currentBrokenNumbers.join(", ") : "なし";
         sendStatusEl.style.color = "#81c784";
-        sendStatusEl.textContent = `送信しました（点灯番号: ${textNums}）`;
+        sendStatusEl.textContent = `送信しました（糸切れ番号: ${textNums}）`;
       } catch (err) {
         sendStatusEl.style.color = "#ff8a80";
         sendStatusEl.textContent = `送信エラー: ${err.message}`;
@@ -104,90 +104,101 @@
         sendBtn.disabled = false;
       }
     }
-    sendBtn.addEventListener("click", sendLitNumbersToSheet);
+    sendBtn.addEventListener("click", sendBrokenNumbersToSheet);
 
-    // 青ラベル領域を抽出し、その「真上の黒いセンサー下縁」を赤ランプ枠にする
-    function findUnitsFromBlueLabel(imgData, w, h) {
+    // 黒いローラー領域を抽出し、その「左上の青ラベル」と「ローラー上の白筋（糸）」を対応付ける
+    function findRollersAndLabels(imgData, w, h) {
       const d = imgData.data;
-      const mask = new Uint8Array(w * h);
+      const darkMask = new Uint8Array(w * h);
 
-      for (let y = 0; y < h; y += 2) {
-        for (let x = 0; x < w; x += 2) {
+      const minY = Math.floor(h * 0.25);
+      const maxY = Math.floor(h * 0.85);
+
+      for (let y = minY; y < maxY; y += 3) {
+        for (let x = 0; x < w; x += 3) {
           const idx = (y * w + x) * 4;
           const r = d[idx], g = d[idx + 1], b = d[idx + 2];
-          if (b > 95 && b - r > 30 && b - g > 15) {
-            mask[y * w + x] = 1;
+          const maxCh = Math.max(r, g, b);
+          const minCh = Math.min(r, g, b);
+          // 黒色ローラー判定（暗く、色味が少ない）
+          if (maxCh < 75 && (maxCh - minCh) < 28) {
+            darkMask[y * w + x] = 1;
           }
         }
       }
 
-      const labels = [];
-      for (let y = 40; y < h - 40; y += 6) {
+      const candidates = [];
+      for (let y = minY + 20; y < maxY - 20; y += 12) {
         let x = 0;
         while (x < w) {
-          if (mask[y * w + x]) {
+          if (darkMask[y * w + x]) {
             const startX = x;
-            while (x < w && mask[y * w + x]) x += 2;
-            const lw = x - startX;
-            // 青ボタンよりやや広め〜同等のラベル幅を対象（下部の小ボタンは除外しやすいよう高さも考慮）
-            if (lw >= 36 && lw <= 220) {
-              const lh = Math.max(24, Math.round(lw * 0.55));
-              labels.push({ x: startX, y: Math.max(0, y - Math.round(lh * 0.45)), w: lw, h: lh });
+            while (x < w && darkMask[y * w + x]) x += 3;
+            const rw = x - startX;
+            if (rw >= Math.round(w * 0.11) && rw <= Math.round(w * 0.36)) {
+              const rh = Math.round(rw * 0.85);
+              candidates.push({
+                x: startX,
+                y: Math.max(0, y - Math.round(rh * 0.5)),
+                w: rw,
+                h: rh,
+              });
             }
           } else {
-            x += 2;
+            x += 3;
           }
         }
       }
 
-      // 縦方向に近接する重複を間引き、画面上〜中段にあるラベルを優先
-      const filtered = [];
-      for (const lb of labels) {
-        if (!filtered.some(f => Math.abs(f.x - lb.x) < lb.w * 0.65 && Math.abs(f.y - lb.y) < lb.h * 1.4)) {
-          filtered.push(lb);
+      // 重複枠を間引き、左から並べる
+      const rollers = [];
+      for (const c of candidates) {
+        if (!rollers.some(r => Math.abs(r.x - c.x) < c.w * 0.65 && Math.abs(r.y - c.y) < c.h * 0.65)) {
+          rollers.push(c);
         }
       }
+      rollers.sort((a, b) => a.x - b.x);
 
-      return filtered.slice(0, 8).map(lb => {
-        const centerX = lb.x + lb.w * 0.5;
-        const lampW = Math.round(lb.w * 1.3);
-        const lampH = Math.round(lb.h * 1.5);
-        const lampX = Math.max(0, Math.min(w - lampW, Math.round(centerX - lampW * 0.5)));
-        const lampY = Math.max(0, Math.round(lb.y - lb.h * 2.4));
+      return rollers.slice(0, 6).map(r => {
+        // ローラーの左上付近にある青ラベル枠（184, 183 など）
+        const ocrW = Math.round(r.w * 0.72);
+        const ocrH = Math.round(r.h * 0.34);
+        const ocrX = Math.max(0, Math.min(w - ocrW, Math.round(r.x - r.w * 0.12)));
+        const ocrY = Math.max(0, Math.round(r.y - r.h * 1.12));
 
         return {
-          ocrBox: lb,
-          lampBox: { x: lampX, y: lampY, w: lampW, h: lampH },
+          rollerBox: r,
+          ocrBox: { x: ocrX, y: ocrY, w: ocrW, h: ocrH },
           labelText: "?",
-          isLit: false,
+          isBroken: false,
+          threadRatio: 0,
         };
       });
     }
 
-    // 小さな赤色LED向けに高感度判定
-    function checkSmallRedLed(imgData, w, h, box) {
+    // ローラー上の白い筋（糸）の割合を計算（低いほど糸切れの可能性が高い）
+    function calcThreadRatio(imgData, w, h, box) {
       const d = imgData.data;
-      const rx0 = Math.max(0, Math.floor(box.x));
-      const rx1 = Math.min(w, Math.floor(box.x + box.w));
-      const ry0 = Math.max(0, Math.floor(box.y));
-      const ry1 = Math.min(h, Math.floor(box.y + box.h));
+      const rx0 = Math.max(0, Math.floor(box.x + box.w * 0.1));
+      const rx1 = Math.min(w, Math.floor(box.x + box.w * 0.9));
+      const ry0 = Math.max(0, Math.floor(box.y + box.h * 0.15));
+      const ry1 = Math.min(h, Math.floor(box.y + box.h * 0.85));
 
       let total = 0;
-      let redPixels = 0;
+      let brightStreak = 0;
 
       for (let y = ry0; y < ry1; y += 2) {
         for (let x = rx0; x < rx1; x += 2) {
           const idx = (y * w + x) * 4;
           const r = d[idx], g = d[idx + 1], b = d[idx + 2];
           total++;
-          const isLedRed = r > 130 && r - g > 45 && r - b > 35;
-          if (isLedRed) redPixels++;
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          if (lum > 165) brightStreak++;
         }
       }
-      return total > 0 ? redPixels / total : 0;
+      return total > 0 ? brightStreak / total : 0;
     }
 
-    // 白文字の視認性を上げる2値化切り出し
     function prepareOcrCanvas(box) {
       const c = document.createElement("canvas");
       c.width = box.w * 3;
@@ -199,7 +210,7 @@
       const data = img.data;
       for (let i = 0; i < data.length; i += 4) {
         const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-        const v = lum > 155 ? 255 : 0; // 白文字を白、背景を黒に強調
+        const v = lum > 150 ? 255 : 0;
         data[i] = data[i + 1] = data[i + 2] = v;
       }
       cctx.putImageData(img, 0, 0);
@@ -211,25 +222,27 @@
       isRecognizing = true;
 
       const fullImg = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const litSet = new Set();
+      const brokenSet = new Set();
 
       for (const u of units) {
+        const ratio = calcThreadRatio(fullImg, canvas.width, canvas.height, u.rollerBox);
+        u.threadRatio = ratio;
+        // 白い糸筋が少なければ糸切れと判定（実機照明に合わせて 0.03〜0.08 で調整）
+        u.isBroken = ratio < 0.04;
+
         const ocrCanvas = prepareOcrCanvas(u.ocrBox);
         const { data } = await worker.recognize(ocrCanvas);
         const num = parseInt(data.text.replace(/\D/g, ""), 10);
-        const redRatio = checkSmallRedLed(fullImg, canvas.width, canvas.height, u.lampBox);
-        const isLit = redRatio > 0.015;
-
         u.labelText = (num >= 1 && num <= 216) ? `${num}` : "?";
-        u.isLit = isLit;
-        if (u.labelText !== "?" && isLit) {
-          litSet.add(Number(u.labelText));
+
+        if (u.isBroken && u.labelText !== "?") {
+          brokenSet.add(Number(u.labelText));
         }
       }
 
-      currentLitNumbers = Array.from(litSet).sort((a, b) => a - b);
+      currentBrokenNumbers = Array.from(brokenSet).sort((a, b) => a - b);
       window.__lastUnits = units;
-      litListEl.textContent = currentLitNumbers.length > 0 ? currentLitNumbers.join(", ") : "なし";
+      litListEl.textContent = currentBrokenNumbers.length > 0 ? currentBrokenNumbers.join(", ") : "なし";
       isRecognizing = false;
     }
 
@@ -237,23 +250,23 @@
       if (video.readyState === video.HAVE_ENOUGH_DATA) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
         const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const units = findUnitsFromBlueLabel(imgData, canvas.width, canvas.height);
+        const units = findRollersAndLabels(imgData, canvas.width, canvas.height);
 
         for (const u of units) {
           ctx.strokeStyle = "#00e5ff";
           ctx.lineWidth = 2;
           ctx.strokeRect(u.ocrBox.x, u.ocrBox.y, u.ocrBox.w, u.ocrBox.h);
 
-          ctx.strokeStyle = "#ff5252";
-          ctx.strokeRect(u.lampBox.x, u.lampBox.y, u.lampBox.w, u.lampBox.h);
+          ctx.strokeStyle = "#ffd600";
+          ctx.strokeRect(u.rollerBox.x, u.rollerBox.y, u.rollerBox.w, u.rollerBox.h);
         }
 
         if (window.__lastUnits) {
           for (const u of window.__lastUnits) {
-            ctx.fillStyle = u.isLit ? "#ff1744" : "#00e676";
+            ctx.fillStyle = u.isBroken ? "#ff1744" : "#00e676";
             ctx.font = "bold 20px sans-serif";
             ctx.fillText(
-              `${u.labelText}:${u.isLit ? "ON" : "OFF"}`,
+              `${u.labelText}:${u.isBroken ? "糸切れ" : "正常"}`,
               u.ocrBox.x,
               Math.max(20, u.ocrBox.y - 6)
             );
