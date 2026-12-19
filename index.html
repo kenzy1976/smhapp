@@ -172,8 +172,9 @@
       const d = imgData.data;
       const darkMask = new Uint8Array(w * h);
 
-      const minY = Math.floor(h * 0.15);
-      const maxY = Math.floor(h * 0.88);
+      // 184・183 の青ラベルより下、最下部ラベルより上の帯に絞る
+      const minY = Math.floor(h * 0.42);
+      const maxY = Math.floor(h * 0.78);
 
       for (let y = minY; y < maxY; y += 3) {
         for (let x = 0; x < w; x += 3) {
@@ -181,27 +182,29 @@
           const r = d[idx], g = d[idx + 1], b = d[idx + 2];
           const maxCh = Math.max(r, g, b);
           const minCh = Math.min(r, g, b);
-          if (maxCh < 105 && (maxCh - minCh) < 38) {
+          if (maxCh < 95 && (maxCh - minCh) < 32) {
             darkMask[y * w + x] = 1;
           }
         }
       }
 
       const candidates = [];
-      for (let y = minY + 20; y < maxY - 20; y += 8) {
+      for (let y = minY + 10; y < maxY - 10; y += 10) {
         let x = 0;
         while (x < w) {
           if (darkMask[y * w + x]) {
             const startX = x;
             while (x < w && darkMask[y * w + x]) x += 3;
             const rw = x - startX;
-            if (rw >= Math.round(w * 0.06) && rw <= Math.round(w * 0.45)) {
+            // 左端の細かな影を除外し、ローラー幅に合わせる
+            if (rw >= Math.round(w * 0.14) && rw <= Math.round(w * 0.36)) {
               const rh = Math.round(rw * 0.85);
               candidates.push({
                 x: startX,
                 y: Math.max(0, y - Math.round(rh * 0.5)),
                 w: rw,
                 h: rh,
+                cx: startX + rw * 0.5,
               });
             }
           } else {
@@ -210,22 +213,25 @@
         }
       }
 
+      // 横幅が大きい候補を優先し、中心が近い重複を排除
+      candidates.sort((a, b) => b.w - a.w);
       const rollers = [];
       for (const c of candidates) {
-        if (!rollers.some(r => Math.abs(r.x - c.x) < c.w * 0.65 && Math.abs(r.y - c.y) < c.h * 0.65)) {
+        if (!rollers.some(r => Math.abs(r.cx - c.cx) < Math.max(r.w, c.w) * 0.75)) {
           rollers.push(c);
         }
       }
       rollers.sort((a, b) => a.x - b.x);
 
-      return rollers.slice(0, 6).map(r => {
-        const ocrW = Math.round(r.w * 0.72);
-        const ocrH = Math.round(r.h * 0.34);
-        const ocrX = Math.max(0, Math.min(w - ocrW, Math.round(r.x - r.w * 0.12)));
-        const ocrY = Math.max(0, Math.round(r.y - r.h * 1.12));
+      return rollers.slice(0, 4).map(r => {
+        // 184 / 183 などの青ラベルへ合わせる枠（ローラー幅基準）
+        const ocrW = Math.round(r.w * 0.95);
+        const ocrH = Math.round(r.h * 0.42);
+        const ocrX = Math.max(0, Math.min(w - ocrW, Math.round(r.cx - ocrW * 0.35)));
+        const ocrY = Math.max(0, Math.round(r.y - r.h * 1.45));
 
         return {
-          rollerBox: r,
+          rollerBox: { x: r.x, y: r.y, w: r.w, h: r.h },
           ocrBox: { x: ocrX, y: ocrY, w: ocrW, h: ocrH },
           labelText: "?",
           isBroken: false,
@@ -233,7 +239,7 @@
         };
       });
     }
-
+    
     function calcThreadRatio(imgData, w, h, box) {
       const d = imgData.data;
       const rx0 = Math.max(0, Math.floor(box.x + box.w * 0.1));
